@@ -30,6 +30,14 @@ export const state = {
   // Which metric the Team view ranks by: skills, bosses or activities.
   teamMetric: "skills",
 
+  // The selected player's raw hiscores payload, for history lookups.
+  data: null,
+
+  // Wise Old Man history per player name (wom.loadHistory results), shared
+  // by the item views' recent counts and the Team view's gain columns.
+  history: {},
+  historyAt: 0,
+
   // GIM results live here, not in the DOM. Any render used to replace the GIM
   // panels with a placeholder that nothing resolved.
   gim: { results: [], loading: false, loaded: false, cycleIndex: 0 }

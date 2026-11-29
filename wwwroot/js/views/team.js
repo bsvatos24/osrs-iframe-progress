@@ -12,6 +12,7 @@ import { playerTier } from "../osrs.js";
 import { formatCompact, iconForActivity, iconForSkill, progressColor } from "../format.js";
 import { activityTotals, levelUpCandidates, skillTotals, teamEntryTotals } from "../model.js";
 import { gains, historyDepth } from "../history.js";
+import { countGains, historyPoints, periodTotals, PERIODS } from "../gains.js";
 
 const SIDE_LIMIT = 15;
 
@@ -40,7 +41,9 @@ const METRICS = {
     formatSecondary: function (v) { return v.toLocaleString(); },
     gainKey: "kc",
     sideTitle: "Most killed",
-    side: function (rows) { return topEntries(rows, "bosses"); }
+    recentTitle: "Kills this week",
+    side: function (rows) { return topEntries(rows, "bosses"); },
+    recent: function (rows) { return recentEntries(rows, true); }
   },
   activities: {
     title: "Activities",
@@ -52,7 +55,9 @@ const METRICS = {
     formatSecondary: function (v) { return v.toLocaleString(); },
     gainKey: "clues",
     sideTitle: "Most completed",
-    side: function (rows) { return topEntries(rows, "activities"); }
+    recentTitle: "Completed this week",
+    side: function (rows) { return topEntries(rows, "activities"); },
+    recent: function (rows) { return recentEntries(rows, false); }
   }
 };
 
@@ -66,7 +71,7 @@ export function renderTeamView(state, bucket, roster) {
   }
 
   const byName = new Map(state.gim.results.map(function (r) { return [r.player, r]; }));
-  const rows = buildRows(roster, byName, metric);
+  const rows = buildRows(roster, byName, metric, state.history || {});
 
   const wrap = el("div", "teamWrap");
   wrap.appendChild(standings(rows, metric));
@@ -83,10 +88,16 @@ function members(rows) {
   return rows.map(function (row) { return { name: row.name, data: row.raw }; });
 }
 
-function buildRows(roster, byName, metric) {
+function buildRows(roster, byName, metric, histories) {
+  const now = Date.now();
   return roster.map(function (member) {
     const result = byName.get(member.name);
     const data = result && result.data ? result.data : null;
+    // Wise Old Man's shared history first; this device's own daily snapshots
+    // only when WOM has nothing for this player.
+    const points = data ? historyPoints(histories[member.name], data, result.fetchedAt) : null;
+    const womToday = points ? periodTotals(points, PERIODS.today.since(now)) : null;
+    const womWeek = points ? periodTotals(points, PERIODS.week.since(now)) : null;
 
     return {
       name: member.name,
@@ -95,8 +106,9 @@ function buildRows(roster, byName, metric) {
       acts: data
         ? activityTotals(data)
         : { bossKc: 0, uniqueBosses: 0, activityScore: 0, clues: 0, collections: 0 },
-      today: data ? gains(member.name, data, 0) : null,
-      week: data ? gains(member.name, data, 7) : null,
+      today: womToday || (data ? gains(member.name, data, 0) : null),
+      week: womWeek || (data ? gains(member.name, data, 7) : null),
+      points: points,
       depth: historyDepth(member.name),
       // Every skill at 99, or every skill at 200M, marks the whole row.
       tier: data ? playerTier(data.skills) : null,
@@ -149,7 +161,7 @@ function standings(rows, metric) {
 
   panel.appendChild(table);
   panel.appendChild(el("div", "teamNote",
-    "Gains come from this device's own daily snapshots, so they start from the day you first opened this page here."));
+    "Today and 7 days come from Wise Old Man's history, or this device's own daily snapshots where Wise Old Man has none."));
   return panel;
 }
 
@@ -174,7 +186,10 @@ function gainCell(gain, depth, ok, key) {
 
   const cell = el("div", "teamCell teamGain teamGainPositive",
     "+" + formatCompact(gain[key]));
-  cell.title = "since " + gain.since;
+  // WOM totals carry a timestamp, local snapshots a "YYYY-MM-DD" day key.
+  cell.title = "since " + (typeof gain.since === "number"
+    ? new Date(gain.since).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })
+    : gain.since);
   return cell;
 }
 
@@ -182,9 +197,14 @@ function gainCell(gain, depth, ok, key) {
 
 function sidePanel(rows, metric) {
   const panel = el("div", "teamPanel teamPanelSide");
-  panel.appendChild(el("div", "teamPanelTitle", metric.sideTitle));
 
-  const items = metric.side(rows);
+  // What the team is actually doing right now beats all-time totals, so the
+  // week's kills lead whenever there are any; with no recent history (WOM
+  // loading or down, or a quiet week) it falls back to the all-time list.
+  const recent = metric.recent ? metric.recent(rows) : [];
+  const items = recent.length ? recent : metric.side(rows);
+  panel.appendChild(el("div", "teamPanelTitle", recent.length ? metric.recentTitle : metric.sideTitle));
+
   if (items.length === 0) {
     panel.appendChild(el("div", "teamEmpty", "No data yet"));
     return panel;
@@ -246,6 +266,33 @@ function topEntries(rows, kind) {
       sub: item.leader ? item.leader + " leads with " + item.best.toLocaleString() : "",
       pct: (item.total / max) * 100,
       value: item.total.toLocaleString()
+    };
+  });
+}
+
+// Every member's gains this week in each boss (or each activity), biggest
+// first: "Corrupted Gauntlet / IronBengal / +23".
+function recentEntries(rows, bosses) {
+  const since = PERIODS.week.since(Date.now());
+  const list = [];
+  rows.forEach(function (row) {
+    if (!row.points) return;
+    countGains(row.points, since).forEach(function (g) {
+      if (g.isBoss === bosses) list.push({ player: row.name, name: g.name, count: g.count });
+    });
+  });
+  list.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name); });
+  if (list.length === 0) return [];
+  const max = list[0].count;
+
+  return list.slice(0, SIDE_LIMIT).map(function (item) {
+    return {
+      iconUrl: iconForActivity(item.name),
+      iconAlt: item.name,
+      main: item.name,
+      sub: item.player,
+      pct: (item.count / max) * 100,
+      value: "+" + item.count.toLocaleString()
     };
   });
 }

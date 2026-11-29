@@ -1,5 +1,6 @@
 // ============================================================
-// Wise Old Man: shared XP history for the web app's gains views.
+// Wise Old Man: shared history for gains on both apps - XP per skill, and
+// kill counts / completions per boss and activity.
 //
 // The hiscores only say what a player has now. Wise Old Man (wiseoldman.net)
 // stores a snapshot every time a player is updated, on its servers, so every
@@ -16,7 +17,8 @@
 // load here is at most two requests per player, throttled by the caller.
 // ============================================================
 
-import { SKILL_NAMES } from "./hiscore-data.js";
+import { ACTIVITY_NAMES, BOSS_NAME_LIST, SKILL_NAMES } from "./hiscore-data.js";
+import { NON_COUNT_ACTIVITIES } from "./constants.js";
 
 export const WOM_API = "https://api.wiseoldman.net/v2";
 export const WOM_SITE = "https://wiseoldman.net";
@@ -30,6 +32,29 @@ const TIMEOUT_MS = 10000;
 const SKILL_KEYS = SKILL_NAMES.map(function (name) {
   return { name: name, key: name === "Runecraft" ? "runecrafting" : name.toLowerCase() };
 });
+
+// WOM keys bosses and activities by snake_case name ("the_corrupted_gauntlet"),
+// which for nearly every entry is the hiscores name with the punctuation
+// dropped. The exceptions are spelled out. League Points has no WOM metric,
+// and ranks or points balances (NON_COUNT_ACTIVITIES) are not counts, so a
+// "gain" in them would mean nothing - neither is tracked.
+const SCORE_ALIASES = {
+  "Tombs of Amascut: Expert Mode": "tombs_of_amascut_expert",
+  "Rifts closed": "guardians_of_the_rift"
+};
+
+function womKey(name) {
+  if (SCORE_ALIASES[name]) return SCORE_ALIASES[name];
+  return name.toLowerCase().replace(/'/g, "").replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+}
+
+// Some WOM keys carry a "the_" the hiscores name does not, so both are tried
+// against each snapshot.
+const SCORE_KEYS = BOSS_NAME_LIST.map(function (name) { return { name: name, group: "bosses", field: "kills" }; })
+  .concat(ACTIVITY_NAMES
+    .filter(function (name) { return !NON_COUNT_ACTIVITIES.has(name); })
+    .map(function (name) { return { name: name, group: "activities", field: "score" }; }))
+  .map(function (s) { return Object.assign(s, { key: womKey(s.name) }); });
 
 export function womProfileUrl(player) {
   return WOM_SITE + "/players/" + encodeURIComponent(player);
@@ -54,8 +79,9 @@ function requestUpdate(player) {
   return request("POST", "/players/" + encodeURIComponent(player)).catch(function () {});
 }
 
-// A WOM snapshot reduced to what the gains views use: when, and each skill's
-// XP by display name (null where unranked).
+// A WOM snapshot reduced to what the gains views use: when, each skill's XP,
+// and each boss's kills / activity's score, all by hiscores display name.
+// null where unranked: the real number is below the hiscores' cutoff, not 0.
 function toPoint(snapshot) {
   const skills = {};
   const data = (snapshot.data && snapshot.data.skills) || {};
@@ -63,7 +89,16 @@ function toPoint(snapshot) {
     const xp = data[s.key] && data[s.key].experience;
     skills[s.name] = typeof xp === "number" && xp >= 0 ? xp : null;
   });
-  return { at: Date.parse(snapshot.createdAt), skills: skills };
+
+  const scores = {};
+  SCORE_KEYS.forEach(function (s) {
+    const group = (snapshot.data && snapshot.data[s.group]) || {};
+    const row = group[s.key] || group["the_" + s.key];
+    const n = row && row[s.field];
+    scores[s.name] = typeof n === "number" && n >= 0 ? n : null;
+  });
+
+  return { at: Date.parse(snapshot.createdAt), skills: skills, scores: scores };
 }
 
 // One player's recent history, oldest first:

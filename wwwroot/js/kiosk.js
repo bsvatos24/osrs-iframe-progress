@@ -23,6 +23,8 @@ import { maxTier } from "./osrs.js";
 import { getBucket, observeBucket, onBucketChange } from "./mode.js";
 import { invalidate, flush, setPainter, state } from "./store.js";
 import { snapshot } from "./history.js";
+import { loadHistories } from "./wom.js";
+import { countGain, dailyCounts, historyPoints, PERIODS } from "./gains.js";
 import { renderGimView } from "./views/gim.js";
 import { renderItemView } from "./views/item.js";
 import { renderTeamView } from "./views/team.js";
@@ -30,6 +32,12 @@ import { renderTotalView } from "./views/total.js";
 
 const CYCLE_INTERVAL_MS = config.cycleMs;
 const REFRESH_INTERVAL_MS = config.refreshMs;
+
+// Wise Old Man allows 20 requests a minute per IP without a key, and every
+// widget slot iCUE runs is its own page making its own requests. Snapshots
+// only change when someone updates a player, so a quarter hour loses little.
+const HISTORY_MIN_MS = 15 * 60 * 1000;
+const RECENT_DAYS = 7;
 
 // The GIM roster: config.players in order, each given a die-5 slot.
 const ROSTER = config.players.map(function (name, i) {
@@ -78,6 +86,7 @@ export function start() {
   setPainter(paint);
   loadData();
   if (TEAM_CATEGORIES.has(state.category)) loadGimData();
+  loadHistoryData();
   // loadData() only marks header+main dirty; the first paint must cover the
   // whole shell or the footer never gets built.
   invalidate();
@@ -112,7 +121,7 @@ function paintMain(current) {
   const view = state.category === "gim" ? renderGimView(state, bucket, ROSTER)
     : state.category === "team" ? renderTeamView(state, bucket, ROSTER)
     : state.category === "total" ? renderTotalView(state)
-    : renderItemView(Object.assign({ current: current, bucket: bucket }, state));
+    : renderItemView(Object.assign({ current: current, bucket: bucket, recent: recentFor(current) }, state));
 
   shell.main.className = view.className;
   replaceChildren(shell.main, ...view.children);
@@ -136,6 +145,7 @@ function loadData() {
       if (!result.data) return;
 
       snapshot(state.player, result.data);
+      state.data = result.data;
       state.items = mapHiscoresToDisplayItems(result.data);
       applyItemSlug();
       preserveSelection();
@@ -211,6 +221,57 @@ function loadGimData() {
       invalidate("main");
       startCycleTimer();
     });
+}
+
+// Wise Old Man history for the whole roster: the item views need the selected
+// player's, and the Team view needs everyone's. Never blocks a render - views
+// show what they can until it lands.
+let historyAbortController = null;
+
+function loadHistoryData(force) {
+  if (!force && Date.now() - state.historyAt < HISTORY_MIN_MS) return;
+  if (historyAbortController) historyAbortController.abort();
+  const controller = new AbortController();
+  historyAbortController = controller;
+  state.historyAt = Date.now();
+
+  const names = ROSTER.map(function (m) { return m.name; });
+  if (!names.includes(state.player)) names.push(state.player);
+
+  loadHistories(names, controller.signal)
+    .then(function (results) {
+      results.forEach(function (h, i) {
+        const had = state.history[names[i]];
+        // A failed refresh keeps history that loaded earlier.
+        if (h.status === "error" && had && had.status === "ok") return;
+        state.history[names[i]] = h;
+      });
+      invalidate("main");
+    })
+    .catch(function (e) {
+      if (!isAbort(e)) console.error("[kiosk] history load failed", e);
+    })
+    .finally(function () {
+      if (historyAbortController === controller) historyAbortController = null;
+    });
+}
+
+// Kills / completions gained recently in the current boss or activity:
+//   { status: "loading" | "untracked" | "error" | "ok", error?, today, week, daily }
+function recentFor(current) {
+  if (!current || current.milestoneUnit !== "kills") return null;
+  const history = state.history[state.player];
+  if (!history) return { status: "loading" };
+  if (history.status !== "ok") return { status: history.status, error: history.error };
+
+  const points = historyPoints(history, state.data, state.fetchedAt);
+  const now = Date.now();
+  return {
+    status: "ok",
+    today: countGain(points, current.name, PERIODS.today.since(now)),
+    week: countGain(points, current.name, PERIODS.week.since(now)),
+    daily: dailyCounts(points, current.name, now, RECENT_DAYS)
+  };
 }
 
 function isAbort(err) {
@@ -313,6 +374,7 @@ function stopPollTimer() {
 function refreshAll() {
   loadData();
   if (TEAM_CATEGORIES.has(state.category)) loadGimData();
+  loadHistoryData();
 }
 
 function setupVisibilityHandling() {
@@ -388,6 +450,9 @@ function onMetricChange(metric) {
 function onPlayerChange(name) {
   if (name === state.player) return;
   state.player = name;
+  // Recent counts must not pair the new player's history with the previous
+  // player's live numbers while the new hiscores are in flight.
+  state.data = null;
   // Deliberately keep pinnedId AND lastSelectedId: skill and activity ids are
   // stable across players, so switching to a teammate should land on the same
   // skill rather than resetting to the first one. preserveSelection() resolves

@@ -8,6 +8,7 @@
 // ============================================================
 
 import { rankedValue } from "./model.js";
+import { BOSS_NAMES, NON_COUNT_ACTIVITIES } from "./constants.js";
 import { levelForXp } from "./osrs.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -26,14 +27,21 @@ export function startOfDay(ms) {
   return d.getTime();
 }
 
-// The live hiscores payload as a point.
+// The live hiscores payload as a point. Scores are kept only for names the
+// history tracks (anything else could never form a gain anyway), and null
+// where unranked, matching wom.js.
 export function livePoint(data, at) {
   const skills = {};
   ((data && data.skills) || []).forEach(function (s) {
     if (s.name === "Overall") return;
     skills[s.name] = typeof s.xp === "number" && s.xp >= 0 ? rankedValue(s.xp) : null;
   });
-  return { at: at, skills: skills };
+  const scores = {};
+  ((data && data.activities) || []).forEach(function (a) {
+    if (NON_COUNT_ACTIVITIES.has(a.name)) return;
+    scores[a.name] = typeof a.score === "number" && a.score >= 0 ? a.score : null;
+  });
+  return { at: at, skills: skills, scores: scores };
 }
 
 // History points plus the live one, oldest first. The live point is only
@@ -42,6 +50,13 @@ export function timeline(points, live) {
   const list = (points || []).slice();
   if (live && (!list.length || live.at > list[list.length - 1].at)) list.push(live);
   return list;
+}
+
+// A member's full timeline from a wom.loadHistory result plus their live
+// hiscores, or null while history is loading or unavailable.
+export function historyPoints(history, data, fetchedAt) {
+  if (!history || history.status !== "ok" || !data) return null;
+  return timeline(history.points, livePoint(data, fetchedAt || Date.now()));
 }
 
 // The newest point at or before `ms`, or null.
@@ -169,4 +184,96 @@ export function events(player, points, since) {
   // Newest first; at the same moment, the milestone before the XP behind it.
   const rank = { "200m": 0, level: 1, xp: 2 };
   return out.sort(function (x, y) { return y.at - x.at || rank[x.type] - rank[y.type]; });
+}
+
+// --- Kill counts and completions -------------------------------------------
+// The same rules as XP, applied to point.scores: a gain needs a number at
+// both ends (unranked is unknown, not zero), and a point from before scores
+// were recorded simply has none.
+
+function scoreOf(point, name) {
+  const v = point && point.scores ? point.scores[name] : undefined;
+  return typeof v === "number" ? v : null;
+}
+
+function countBetween(a, b, name) {
+  const was = scoreOf(a, name);
+  const now = scoreOf(b, name);
+  return was == null || now == null || now <= was ? 0 : now - was;
+}
+
+// Kills / completions gained in one entry since `since`:
+//   { count, from, partial } or null when history cannot say.
+export function countGain(points, name, since) {
+  if (!points || points.length < 2) return null;
+  const base = pointAt(points, since) || points[0];
+  const end = points[points.length - 1];
+  if (base === end || scoreOf(end, name) == null) return null;
+  // Not on the hiscores at the start of the window but on them now: the
+  // starting count is unknown, so any number shown would be invented.
+  if (scoreOf(base, name) == null) return null;
+  return { count: countBetween(base, end, name), from: base.at, partial: base.at > since };
+}
+
+// Count gained on each of the last `days` local days for one entry, oldest
+// first: [{ day, count }], count null for a day history does not cover.
+export function dailyCounts(points, name, now, days) {
+  const out = [];
+  const today = startOfDay(now);
+  for (let i = days - 1; i >= 0; i--) {
+    const dayStart = new Date(today);
+    dayStart.setDate(dayStart.getDate() - i);
+    const nextDay = new Date(dayStart);
+    nextDay.setDate(nextDay.getDate() + 1);
+    const before = pointAt(points || [], dayStart.getTime());
+    const after = pointAt(points || [], nextDay.getTime() - 1);
+    const known = before && after && scoreOf(before, name) != null && scoreOf(after, name) != null;
+    out.push({ day: dayStart.getTime(), count: known ? countBetween(before, after, name) : null });
+  }
+  return out;
+}
+
+// Every entry with a gain since `since`, biggest first:
+// [{ name, count, isBoss }].
+export function countGains(points, since) {
+  if (!points || points.length < 2) return [];
+  const base = pointAt(points, since) || points[0];
+  const end = points[points.length - 1];
+  if (base === end) return [];
+  return Object.keys(end.scores || {})
+    .map(function (name) {
+      return { name: name, count: countBetween(base, end, name), isBoss: BOSS_NAMES.has(name) };
+    })
+    .filter(function (row) { return row.count > 0; })
+    .sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name); });
+}
+
+// Team-table totals since `since`, in the shape history.js gains() returns so
+// the Team view can take either: { xp, kc, clues, since } or null.
+export function periodTotals(points, since) {
+  if (!points || points.length < 2) return null;
+  const base = pointAt(points, since) || points[0];
+  const end = points[points.length - 1];
+  if (base === end) return null;
+
+  const xp = Object.keys(end.skills).reduce(function (acc, k) {
+    const was = base.skills[k];
+    const now = end.skills[k];
+    return was == null || now == null || now <= was ? acc : acc + now - was;
+  }, 0);
+
+  // Points from before scores were recorded leave kc and clues unknown
+  // rather than zero.
+  const hasScores = !!(base.scores && end.scores);
+  const kc = hasScores ? Object.keys(end.scores).reduce(function (acc, name) {
+    return BOSS_NAMES.has(name) ? acc + countBetween(base, end, name) : acc;
+  }, 0) : null;
+
+  return {
+    xp: xp,
+    kc: kc,
+    clues: hasScores ? countBetween(base, end, "Clue Scrolls (all)") : null,
+    since: base.at,
+    partial: base.at > since
+  };
 }

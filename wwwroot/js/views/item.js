@@ -4,7 +4,7 @@
 
 import { el } from "../dom.js";
 import { arcGauge, milestoneBar, rankBadge } from "../components.js";
-import { fmt, formatCompact } from "../format.js";
+import { fmt, formatCompact, formatRank } from "../format.js";
 import { MAX_SKILL_XP } from "../osrs.js";
 
 const GAUGE_SIZE = 200;
@@ -20,7 +20,7 @@ export function renderItemView(state) {
     className: "grid",
     children: [
       card("cardArc", state, current, primaryGauge),
-      card("cardArc", state, current, secondaryGauge),
+      card("cardArc", state, current, function (item) { return secondaryGauge(item, state.recent); }),
       msCard
     ]
   };
@@ -76,9 +76,9 @@ function primaryGauge(item) {
   });
 }
 
-function secondaryGauge(item) {
+function secondaryGauge(item, recent) {
   if (item.secondaryType === "rank") {
-    return rankBadge(item.secondaryLabelTop, item.secondaryCurrent);
+    return recent ? recentCard(item, recent) : rankBadge(item.secondaryLabelTop, item.secondaryCurrent);
   }
 
   const target = item.secondaryTarget || 1;
@@ -99,4 +99,66 @@ function secondaryGauge(item) {
     centerSub: capped ? "Maxed" : formatCompact(remaining) + " XP Left",
     centerHint: capped ? "200M reached" : toward200m ? "To 200m XP" : "To 99"
   });
+}
+
+// --- Recent kills / completions --------------------------------------------
+// Today, the last 7 days, and a bar per day, from Wise Old Man's history. The
+// global rank this card used to be all of moves to its foot.
+
+function recentCard(item, recent) {
+  const wrap = el("div", "recent");
+  wrap.appendChild(el("div", "gaugeTop",
+    item.category === "bosses" ? "Recent kills" : "Recent completions"));
+
+  const ok = recent.status === "ok";
+  const totals = el("div", "recentTotals");
+  totals.appendChild(recentTotal("Today", ok ? recent.today : undefined));
+  totals.appendChild(recentTotal("7 days", ok ? recent.week : undefined));
+  wrap.appendChild(totals);
+
+  if (ok) wrap.appendChild(recentChart(recent.daily));
+  else wrap.appendChild(el("div", "recentNote", recentNote(recent)));
+
+  wrap.appendChild(el("div", "gaugeSub recentRank",
+    "Global rank " + formatRank(item.secondaryCurrent)));
+  return wrap;
+}
+
+function recentNote(recent) {
+  if (recent.status === "loading") return "Loading history\u2026";
+  if (recent.status === "untracked") return "Now tracked on Wise Old Man - counts start from its next update";
+  return recent.error || "History unavailable";
+}
+
+// `gain` is a gains.countGain result: undefined while loading, null when the
+// history cannot say (not on the hiscores at the start of the window).
+function recentTotal(label, gain) {
+  const box = el("div", "recentTotal");
+  const known = gain && typeof gain.count === "number";
+  box.appendChild(el("div", "recentNum" + (known && gain.count > 0 ? " recentNumUp" : ""),
+    known ? (gain.count > 0 ? "+" : "") + gain.count.toLocaleString() : "\u2014"));
+  box.appendChild(el("div", "recentLabel", label));
+  return box;
+}
+
+function recentChart(daily) {
+  const chart = el("div", "recentChart");
+  const max = Math.max(1, ...daily.map(function (d) { return d.count || 0; }));
+  const last = daily.length - 1;
+
+  daily.forEach(function (d, i) {
+    const col = el("div", "recentCol" + (i === last ? " recentColToday" : ""));
+    col.appendChild(el("div", "recentCount", d.count == null ? "\u2014" : d.count > 0 ? String(d.count) : ""));
+    const track = el("div", "recentTrack");
+    const bar = el("div", "recentBar");
+    bar.style.height = d.count ? Math.max(4, (d.count / max) * 100) + "%" : "0";
+    track.appendChild(bar);
+    col.appendChild(track);
+    col.appendChild(el("div", "recentDay", i === last ? "Today"
+      : new Date(d.day).toLocaleDateString(undefined, { weekday: "short" })));
+    col.title = new Date(d.day).toLocaleDateString() + ": "
+      + (d.count == null ? "no history" : d.count.toLocaleString());
+    chart.appendChild(col);
+  });
+  return chart;
 }

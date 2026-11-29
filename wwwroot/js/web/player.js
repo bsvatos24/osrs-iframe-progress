@@ -12,6 +12,7 @@ import {
 import { formatCompact, formatRank, iconForActivity, iconForSkill } from "../format.js";
 import { activityTotals, hasSkillLevel, isRanked, rankedValue, skillTotals } from "../model.js";
 import { gains } from "../history.js";
+import { countGain, historyPoints, PERIODS } from "../gains.js";
 import { card, icon, link, list, notice, pageHead, playerHref, stats, toolCard } from "./parts.js";
 import { gainingCard, isOnlyTraining, trainingToggle, weeklyGains } from "./training.js";
 
@@ -47,12 +48,13 @@ export function playerPage(members, member) {
     : card("Skills", "In the order of the game's skills tab", grid));
 
   const cols = el("div", "cols");
+  const recent = recentCounter(member);
   cols.appendChild(card("Bosses", "Most killed first",
-    list(bossRows(member.data), LIST_LIMIT, "No boss kills yet.")));
+    list(bossRows(member.data, recent), LIST_LIMIT, "No boss kills yet.")));
   const side = el("div", "stack");
   side.appendChild(clueCard(member.data));
   side.appendChild(card("Activities", "Minigames and other hiscore entries",
-    list(activityRows(member.data), LIST_LIMIT, "Nothing on the hiscores yet.")));
+    list(activityRows(member.data, recent), LIST_LIMIT, "Nothing on the hiscores yet.")));
   cols.appendChild(side);
   page.appendChild(cols);
 
@@ -158,7 +160,27 @@ function skillTile(s, i, gained) {
   return tile;
 }
 
-function bossRows(data) {
+// "+4 today, +23 this week" for one entry from Wise Old Man's history, or
+// null when there is nothing recent (or no history) to report.
+function recentCounter(member) {
+  const points = historyPoints(member.history, member.data, member.result && member.result.fetchedAt);
+  if (!points) return function () { return null; };
+  const now = Date.now();
+  return function (name) {
+    const today = countGain(points, name, PERIODS.today.since(now));
+    const week = countGain(points, name, PERIODS.week.since(now));
+    if (!week || week.count <= 0) return null;
+    return (today && today.count > 0 ? "+" + today.count.toLocaleString() + " today, " : "")
+      + "+" + week.count.toLocaleString() + " this week";
+  };
+}
+
+function joinSub(...parts) {
+  const text = parts.filter(Boolean).join(" \u00B7 ");
+  return text || null;
+}
+
+function bossRows(data, recent) {
   return (data.activities || [])
     .filter(function (a) { return BOSS_NAMES.has(a.name) && rankedValue(a.score) > 0; })
     .sort(function (a, b) { return rankedValue(b.score) - rankedValue(a.score) || a.name.localeCompare(b.name); })
@@ -169,14 +191,15 @@ function bossRows(data) {
         iconUrl: iconForActivity(a.name),
         iconAlt: a.name,
         main: a.name,
-        sub: next === null ? "Every milestone done" : "Next milestone " + next.toLocaleString(),
+        sub: joinSub(recent(a.name),
+          next === null ? "Every milestone done" : "Next milestone " + next.toLocaleString()),
         pct: next === null ? 100 : segmentFillPct(kc, prevMilestone(kc, KC_MILESTONES), next),
         value: kc.toLocaleString() + " KC"
       };
     });
 }
 
-function activityRows(data) {
+function activityRows(data, recent) {
   return (data.activities || [])
     .filter(function (a) {
       return !BOSS_NAMES.has(a.name) && !CLUE_ROW.test(a.name) && rankedValue(a.score) > 0;
@@ -186,7 +209,7 @@ function activityRows(data) {
         iconUrl: iconForActivity(a.name),
         iconAlt: a.name,
         main: a.name,
-        sub: isRanked(a.rank) ? "Rank " + formatRank(a.rank) : null,
+        sub: joinSub(recent(a.name), isRanked(a.rank) ? "Rank " + formatRank(a.rank) : null),
         value: rankedValue(a.score).toLocaleString()
       };
     });

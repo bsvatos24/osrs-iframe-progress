@@ -12,11 +12,11 @@ consumers from one deploy:
 | Tab | Shows |
 |---|---|
 | Skills | One skill at a time: XP within the current level, XP toward 99 (or toward 200m once 99'd), and level milestones |
-| Bosses | Kill count progress to the next KC milestone, plus global rank |
+| Bosses | Kill count toward the next KC milestone, plus kills today, over 7 days and per day (from Wise Old Man), and global rank |
 | Activities | Same as Bosses, for minigames, clue scrolls and points tables |
 | Total | All 24 skills with level and intra-level progress, plus total level and XP |
 | GIM | Every team member's skills side by side with their totals |
-| Team | Standings ranked by total level, with XP gained today and over 7 days, plus an "about to level" board of the level-ups nearest across the whole team |
+| Team | Standings ranked by total level, boss KC or clues, with gains today and over 7 days, plus a side board: the level-ups nearest across the whole team, or who killed / completed what this week |
 
 In kiosk mode the current category auto-cycles every 6 seconds; **Pin** freezes
 it, the grid button opens a searchable picker, and the player dropdown switches
@@ -133,11 +133,17 @@ the delta permanently at zero. Only fresh reads anchor a day, so a cached
 payload cannot backdate one. History is per-browser, so it starts from the day
 that browser first opened the page and a teammate's phone has its own.
 
-This sits behind a deliberately narrow interface (`snapshot` / `gains` in
-`history.js`) so it can be replaced by [Wise Old Man](https://docs.wiseoldman.net/)'s
-server-side group history - shared across everyone, with records and
-competitions - without touching the views. That would be the natural next step,
-proxied through the existing Worker with the API key server-side.
+Both apps now read [Wise Old Man](https://docs.wiseoldman.net/)'s shared history
+first (`wom.js`, with the maths in `gains.js`): XP per skill and kill counts /
+completions per boss and activity, the same for every viewer from day one. The
+local snapshots above are only the fallback for a player WOM has nothing on.
+WOM records a player only when asked, so whichever app is open asks it to update
+anyone whose newest snapshot is over 30 minutes old - an Edge left running keeps
+the whole group's history dense, which is what makes the per-day boss counts
+accurate. A day's count is measured between the snapshots either side of it.
+
+The kiosk fetches history at most every 15 minutes per widget slot to stay well
+inside WOM's keyless limit of 20 requests a minute per IP.
 
 ## Data source
 
